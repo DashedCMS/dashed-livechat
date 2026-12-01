@@ -1,0 +1,113 @@
+<?php
+
+uses(\Illuminate\Foundation\Testing\RefreshDatabase::class);
+
+use Livewire\Livewire;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Cache;
+use Dashed\DashedPages\Models\Page;
+use Dashed\DashedCore\Models\Customsetting;
+use Dashed\DashedEcommerceCore\Models\Product;
+use Dashed\DashedLivechat\Models\ChatEmbedding;
+use Dashed\DashedLivechat\Ai\Knowledge\ContentText;
+use Dashed\DashedLivechat\Ai\Knowledge\EmbeddingService;
+use Dashed\DashedLivechat\Ai\Knowledge\DatabaseSearchDriver;
+use Dashed\DashedLivechat\Livewire\Frontend\ChatWidget;
+
+function chatbotOpenAi(): void
+{
+    Customsetting::set('open_ai_api_key', 'test');
+    Cache::forever('ai_connected_openai', true);
+}
+
+it('laadt de livechat uit de worktree', function () {
+    expect((new ReflectionClass(EmbeddingService::class))->getFileName())->toContain('claude-namens-robin-livechat-chatbot');
+});
+
+it('vindt via tekst geen offline product en geen product van een andere site', function () {
+    $live = makeChatTestProduct(['name' => ['nl' => 'Blauwe vaas'], 'site_ids' => ['main'], 'public' => 1]);
+    makeChatTestProduct(['name' => ['nl' => 'Blauwe vaas concept'], 'site_ids' => ['main'], 'public' => 0]);
+    makeChatTestProduct(['name' => ['nl' => 'Blauwe vaas elders'], 'site_ids' => ['other'], 'public' => 1]);
+
+    $results = app(DatabaseSearchDriver::class)->search(Product::class, ['name'], 'main', 'vaas', 10);
+
+    expect($results->pluck('id')->all())->toBe([$live->id]);
+});
+
+it('geeft niets terug voor een model zonder sitekolom', function () {
+    $sql = \Dashed\DashedLivechat\Ai\Knowledge\ChatVisibility::apply(\Dashed\DashedLivechat\Models\ChatEvent::query(), 'main')->toSql();
+
+    expect($sql)->toContain('1 = 0');
+});
+
+it('doet geen embedding-aanroep zolang er geen index is', function () {
+    chatbotOpenAi();
+    Http::fake();
+
+    $results = app(EmbeddingService::class)->searchModels(Product::class, 'main', 'vaas', 5);
+
+    expect($results)->toBeEmpty();
+    Http::assertNothingSent();
+});
+
+it('laat een product dat na het indexeren offline ging niet meer terugkomen', function () {
+    chatbotOpenAi();
+    Http::fake(['api.openai.com/*' => Http::response(['data' => [['embedding' => [1.0, 0.0]]]])]);
+
+    $product = makeChatTestProduct(['name' => ['nl' => 'Vaas'], 'site_ids' => ['main'], 'public' => 1]);
+    $svc = app(EmbeddingService::class);
+    $svc->upsertFor($product, 'Vaas', 'main');
+
+    expect($svc->searchModels(Product::class, 'main', 'vaas', 5))->toHaveCount(1);
+
+    $product->forceFill(['public' => 0])->saveQuietly();
+
+    expect($svc->searchModels(Product::class, 'main', 'vaas', 5))->toBeEmpty();
+});
+
+it('haalt leesbare tekst uit blokken en laat instellingen weg', function () {
+    $content = [
+        ['type' => 'header', 'data' => ['title' => 'Verzending', 'background_color' => '#ff0000', 'image' => 12]],
+        ['type' => 'content', 'data' => ['content' => '<p>We versturen <strong>gratis</strong> boven 50 euro.</p><script>alert(1)</script>']],
+        ['type' => 'faq', 'data' => ['faqs' => [['title' => 'Retour?', 'content' => ['type' => 'doc', 'content' => [['type' => 'paragraph', 'content' => [['type' => 'text', 'text' => 'Binnen 30 dagen.']]]]]]]]],
+    ];
+
+    $text = ContentText::from($content);
+
+    expect($text)->toContain('Verzending')
+        ->toContain('We versturen gratis boven 50 euro.')
+        ->toContain('Retour?')
+        ->toContain('Binnen 30 dagen.')
+        ->not->toContain('#ff0000')
+        ->not->toContain('alert');
+});
+
+it('indexeert een pagina met blokken en ruimt verdwenen records op', function () {
+    chatbotOpenAi();
+    Customsetting::set('chat_search_driver', 'embedding', 'main');
+    Http::fake(['api.openai.com/*' => Http::response(['data' => [['embedding' => [0.1, 0.2]]]])]);
+
+    $page = Page::create([
+        'name' => ['nl' => 'Verzending'],
+        'slug' => ['nl' => 'verzending'],
+        'content' => ['nl' => [['type' => 'content', 'data' => ['content' => '<p>Gratis verzending</p>']]]],
+        'site_ids' => ['main'],
+        'public' => 1,
+    ]);
+    $offline = makeChatTestProduct(['name' => ['nl' => 'Oud'], 'site_ids' => ['main'], 'public' => 1]);
+    app(EmbeddingService::class)->upsertFor($offline, 'Oud', 'main');
+    $offline->forceFill(['public' => 0])->saveQuietly();
+
+    $this->artisan('chat:index-embeddings main')->assertExitCode(0);
+
+    expect(ChatEmbedding::where('embeddable_type', Page::class)->where('embeddable_id', $page->id)->exists())->toBeTrue()
+        ->and(ChatEmbedding::where('embeddable_type', Product::class)->where('embeddable_id', $offline->id)->exists())->toBeFalse();
+});
+
+it('laat streamUrl en trigger niet vanuit de browser zetten', function (string $property, mixed $value) {
+    Livewire::test(ChatWidget::class, ['siteId' => 'main'])->set($property, $value);
+})->with([
+    'streamUrl' => ['streamUrl', 'https://evil.example/stream'],
+    'trigger' => ['trigger', ['message' => 'x']],
+    'lastMessageId' => ['lastMessageId', 999],
+])->throws(\Livewire\Features\SupportLockedProperties\CannotUpdateLockedPropertyException::class);

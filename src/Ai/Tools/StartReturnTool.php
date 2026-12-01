@@ -56,6 +56,7 @@ class StartReturnTool implements ChatTool
             $conversation,
             $input['orderNumber'] ?? null,
             $input['email'] ?? null,
+            $input['postcode'] ?? null,
         );
 
         if ($result->status === 'blocked') {

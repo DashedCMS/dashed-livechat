@@ -37,8 +37,7 @@ class GetPageTool implements ChatTool
 
         $locale = $conversation->locale ?: app()->getLocale();
 
-        $page = Page::query()
-            ->whereJsonContains('site_ids', $conversation->site_id)
+        $page = \Dashed\DashedLivechat\Ai\Knowledge\ChatVisibility::apply(Page::query(), $conversation->site_id)
             ->where('slug->' . $locale, $input['slug'] ?? null)
             ->first();
 
@@ -46,10 +45,17 @@ class GetPageTool implements ChatTool
             return ['found' => false];
         }
 
-        return [
+        $result = [
             'found' => true,
             'title' => $page->name,
             'url' => rescue(fn () => $page->getUrl(), null, false),
         ];
+
+        // Kennis v2: de tekst van de pagina zelf, begrensd.
+        if (\Dashed\DashedLivechat\Support\ChatFeatures::ragV2($conversation->site_id)) {
+            $result['content'] = \Dashed\DashedLivechat\Ai\Knowledge\ContentText::from($page->content, 3 * (int) config('dashed-livechat.rag.excerpt_length', 700));
+        }
+
+        return $result;
     }
 }

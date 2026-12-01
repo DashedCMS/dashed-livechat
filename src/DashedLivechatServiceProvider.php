@@ -77,8 +77,39 @@ class DashedLivechatServiceProvider extends PackageServiceProvider
                 '2026_07_31_130100_add_auto_translate_to_chat_conversations_table',
                 '2026_07_31_140000_add_rating_to_chat_conversations_table',
                 '2026_11_25_000001_grant_chat_permissions_to_existing_roles',
+                'update_chat_embeddings_with_chunks',
             ])
             ->runsMigrations();
+    }
+
+    /**
+     * Kennis v2: na opslaan of verwijderen van een product, pagina of artikel
+     * de chatindex bijwerken. Alleen als een tekst- of zichtbaarheidsveld
+     * veranderde (een voorraadupdate niet), en alleen als er een site is met
+     * kennis v2 en semantisch zoeken aan.
+     */
+    public static function luisterNaarKennisWijzigingen(): void
+    {
+        $watched = ['name', 'short_description', 'description', 'content', 'excerpt', 'public', 'site_ids', 'start_date', 'end_date'];
+
+        foreach (array_keys(\Dashed\DashedLivechat\Ai\Knowledge\KnowledgeSources::all()) as $class) {
+            foreach (['saved', 'deleted'] as $event) {
+                \Illuminate\Support\Facades\Event::listen("eloquent.{$event}: {$class}", function ($model) use ($event, $watched) {
+                    rescue(function () use ($model, $event, $watched) {
+                        if ($event === 'saved' && ! $model->wasRecentlyCreated && ! $model->wasChanged($watched)) {
+                            return;
+                        }
+                        // Op de sync-driver zou het opslaan in het beheer zelf de
+                        // betaalde embedding-aanroepen doen; dan pakt de nachtronde het.
+                        if (config('queue.default') === 'sync' || \Dashed\DashedLivechat\Jobs\RefreshChatKnowledgeJob::sites() === []) {
+                            return;
+                        }
+                        \Dashed\DashedLivechat\Jobs\RefreshChatKnowledgeJob::dispatch($model::class, $model->getKey())
+                            ->delay(now()->addMinute());
+                    }, null, false);
+                });
+            }
+        }
     }
 
     public function packageRegistered(): void
@@ -113,6 +144,8 @@ class DashedLivechatServiceProvider extends PackageServiceProvider
                     ->all();
             }]);
         }
+
+        self::luisterNaarKennisWijzigingen();
 
         Livewire::component('chat.widget', ChatWidget::class);
         $this->app->booted(function () {

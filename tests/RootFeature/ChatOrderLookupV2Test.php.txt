@@ -1,0 +1,78 @@
+<?php
+
+uses(\Illuminate\Foundation\Testing\RefreshDatabase::class);
+
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Cache;
+use Dashed\DashedLivechat\Ai\ToolRegistry;
+use Dashed\DashedCore\Models\Customsetting;
+use Dashed\DashedLivechat\Support\ChatFeatures;
+use Dashed\DashedLivechat\Models\ChatConversation;
+use Dashed\DashedLivechat\Ai\Tools\GetOrderStatusTool;
+use Dashed\DashedLivechat\Services\OrderVerification;
+
+beforeEach(fn () => Cache::flush());
+
+function lookupConversation(string $ipHash = 'hash-a'): ChatConversation
+{
+    return ChatConversation::create(['site_id' => 'site', 'public_token' => (string) Str::uuid(), 'ip_hash' => $ipHash]);
+}
+
+it('accepteert de postcode alleen met de schakelaar aan', function () {
+    makeChatTestOrder(['invoice_id' => 'INV-2001', 'zip_code' => '1234 AB']);
+    $verifier = app(OrderVerification::class);
+
+    expect($verifier->verify(lookupConversation(), 'INV-2001', null, '1234ab')->status)->toBe('not_found');
+
+    Customsetting::set(ChatFeatures::ORDER_LOOKUP_V2, true, 'site');
+
+    expect($verifier->verify(lookupConversation(), 'INV-2001', null, '1234ab')->status)->toBe('found')
+        ->and($verifier->verify(lookupConversation(), 'INV-2001', null, '9999ZZ')->status)->toBe('not_found')
+        ->and($verifier->verify(lookupConversation(), 'INV-2001', null, '1234')->status)->toBe('not_found');
+});
+
+it('vindt met de postcode nooit een order van een andere site', function () {
+    Customsetting::set(ChatFeatures::ORDER_LOOKUP_V2, true, 'other');
+    makeChatTestOrder(['invoice_id' => 'INV-2002', 'zip_code' => '1234AB']);
+    $other = ChatConversation::create(['site_id' => 'other', 'public_token' => (string) Str::uuid(), 'ip_hash' => 'x']);
+
+    expect(app(OrderVerification::class)->verify($other, 'INV-2002', null, '1234AB')->status)->toBe('not_found');
+});
+
+it('blokkeert een bezoeker die over meerdere gesprekken heen blijft raden', function () {
+    Customsetting::set(ChatFeatures::ORDER_LOOKUP_V2, true, 'site');
+    config()->set('dashed-livechat.order_lookup_max_attempts_per_ip_per_hour', 3);
+    makeChatTestOrder(['invoice_id' => 'INV-2003']);
+    $verifier = app(OrderVerification::class);
+
+    foreach (range(1, 3) as $i) {
+        $verifier->verify(lookupConversation(), 'GOK-'.$i, 'klant@example.com');
+    }
+
+    expect($verifier->verify(lookupConversation(), 'INV-2003', 'klant@example.com')->status)->toBe('blocked')
+        ->and($verifier->verify(lookupConversation('hash-b'), 'INV-2003', 'klant@example.com')->status)->toBe('found');
+});
+
+it('geeft geen adres of e-mailadres terug, alleen wat de bezoeker nodig heeft', function () {
+    Customsetting::set(ChatFeatures::ORDER_LOOKUP_V2, true, 'site');
+    makeChatTestOrder(['invoice_id' => 'INV-2004', 'zip_code' => '1234AB', 'street' => 'Geheimstraat', 'phone_number' => '0612345678']);
+
+    $result = app(GetOrderStatusTool::class)->handle(['orderNumber' => 'INV-2004', 'postcode' => '1234 ab'], lookupConversation());
+    $json = json_encode($result);
+
+    expect($result['found'])->toBeTrue()
+        ->and($json)->not->toContain('Geheimstraat')->not->toContain('0612345678')->not->toContain('klant@example.com')->not->toContain('1234AB');
+});
+
+it('toont de postcode alleen in het toolschema met de schakelaar aan', function () {
+    $registry = app(ToolRegistry::class);
+    $tool = [app(GetOrderStatusTool::class)];
+    $c = lookupConversation();
+
+    expect($registry->anthropicSchema($tool, $c)[0]['input_schema']['required'])->toContain('email');
+
+    Customsetting::set(ChatFeatures::ORDER_LOOKUP_V2, true, 'site');
+    $schema = $registry->anthropicSchema($tool, $c)[0]['input_schema'];
+
+    expect($schema['required'])->toBe(['orderNumber'])->and($schema['properties'])->toHaveKey('postcode');
+});

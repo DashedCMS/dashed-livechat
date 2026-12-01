@@ -4,7 +4,11 @@ namespace Dashed\DashedLivechat\Commands;
 
 use Illuminate\Console\Command;
 use Dashed\DashedCore\Classes\Sites;
-use Illuminate\Support\Facades\Schema;
+use Dashed\DashedLivechat\Models\ChatEmbedding;
+use Dashed\DashedLivechat\Support\ChatFeatures;
+use Dashed\DashedLivechat\Ai\Knowledge\KnowledgeSources;
+use Dashed\DashedLivechat\Ai\Knowledge\ContentText;
+use Dashed\DashedLivechat\Ai\Knowledge\ChatVisibility;
 use Dashed\DashedCore\Models\BackgroundTask;
 use Dashed\DashedCore\Models\Customsetting;
 use Dashed\DashedLivechat\Ai\Knowledge\EmbeddingService;
@@ -73,7 +77,7 @@ class IndexChatEmbeddings extends Command
                 \Dashed\DashedEcommerceCore\Models\Product::class,
                 $siteId,
                 $embeddings,
-                fn ($p) => trim(($p->name ?? '') . ' ' . ($p->short_description ?? '')),
+                fn ($p) => trim(ContentText::from($p->name) . ' ' . ContentText::from($p->short_description)),
             );
 
             // Pages (optional; dashed-pages).
@@ -82,7 +86,7 @@ class IndexChatEmbeddings extends Command
                     \Dashed\DashedPages\Models\Page::class,
                     $siteId,
                     $embeddings,
-                    fn ($page) => trim(($page->name ?? '') . ' ' . ($page->content ?? '')),
+                    fn ($page) => trim(ContentText::from($page->name) . ' ' . ContentText::from($page->content)),
                 );
             }
 
@@ -92,13 +96,15 @@ class IndexChatEmbeddings extends Command
                     \Dashed\DashedArticles\Models\Article::class,
                     $siteId,
                     $embeddings,
-                    fn ($article) => trim(($article->name ?? '') . ' ' . ($article->content ?? '')),
+                    fn ($article) => trim(ContentText::from($article->name) . ' ' . ContentText::from($article->content)),
                 );
             }
 
             // Geleerde antwoorden van medewerkers meenemen, zodat de bot bij
             // vergelijkbare vragen het echte collega-antwoord ophaalt.
-            \Dashed\DashedLivechat\Models\ChatLearning::where('site_id', $siteId)->where('is_active', true)
+            $learnings = ChatVisibility::apply(\Dashed\DashedLivechat\Models\ChatLearning::query(), $siteId);
+            $this->pruneStale(\Dashed\DashedLivechat\Models\ChatLearning::class, $siteId, (clone $learnings)->select('id'));
+            $learnings
                 ->each(function ($l) use ($embeddings, $siteId) {
                     $text = trim(($l->question ?? '') . ' ' . ($l->answer ?? ''));
                     if ($text !== '') {
@@ -115,16 +121,10 @@ class IndexChatEmbeddings extends Command
 
     private function indexModel(string $modelClass, string $siteId, EmbeddingService $embeddings, callable $textFn): void
     {
-        $model = new $modelClass();
-
-        // Guard site-column: prefer site_ids (JSON array), fall back to site_id (string).
-        if (in_array('site_ids', $model->getFillable()) || Schema::hasColumn($model->getTable(), 'site_ids')) {
-            $query = $modelClass::query()->whereJsonContains('site_ids', $siteId);
-        } elseif (Schema::hasColumn($model->getTable(), 'site_id')) {
-            $query = $modelClass::query()->where('site_id', $siteId);
-        } else {
-            $query = $modelClass::query();
-        }
+        // Alleen wat de chat ook mag tonen: publiek, op deze site, binnen het
+        // publicatievenster. Wat er niet meer aan voldoet gaat uit de index.
+        $query = ChatVisibility::apply($modelClass::query(), $siteId);
+        $this->pruneStale($modelClass, $siteId, (clone $query)->select((new $modelClass())->qualifyColumn((new $modelClass())->getKeyName())));
 
         $total = $query->count();
 
@@ -134,6 +134,20 @@ class IndexChatEmbeddings extends Command
 
         $this->line("  {$modelClass}: {$total} record(s)...");
 
+        // Kennis v2: in stukken, met de tekst erbij.
+        if (ChatFeatures::ragV2($siteId) && ($source = KnowledgeSources::all()[$modelClass] ?? null)) {
+            $query->each(function ($record) use ($embeddings, $source, $siteId) {
+                [$title, $body] = $source($record);
+                if (trim($title . $body) === '') {
+                    return;
+                }
+                $embeddings->upsertChunksFor($record, $title, $body, $siteId);
+                $this->indexedOne();
+            });
+
+            return;
+        }
+
         $query->each(function ($record) use ($embeddings, $textFn, $siteId) {
             $text = $textFn($record);
             if ($text === '') {
@@ -142,6 +156,21 @@ class IndexChatEmbeddings extends Command
             $embeddings->upsertFor($record, $text, $siteId);
             $this->indexedOne();
         });
+    }
+
+    /**
+     * Haal rijen weg voor records die niet meer zichtbaar zijn (verwijderd,
+     * offline gehaald, van de site af). Anders blijven ze vindbaar tot iemand
+     * de tabel met de hand leegt.
+     */
+    private function pruneStale(string $modelClass, string $siteId, \Illuminate\Database\Eloquent\Builder $visible): void
+    {
+        // Als subquery, niet als lijst id's: een grote catalogus loopt anders
+        // tegen het maximum aantal placeholders van MySQL aan.
+        ChatEmbedding::where('site_id', $siteId)
+            ->where('embeddable_type', $modelClass)
+            ->whereNotIn('embeddable_id', $visible->toBase())
+            ->delete();
     }
 
     /**

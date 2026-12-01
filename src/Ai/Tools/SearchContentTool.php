@@ -2,6 +2,12 @@
 
 namespace Dashed\DashedLivechat\Ai\Tools;
 
+use Dashed\DashedCore\Models\Customsetting;
+use Dashed\DashedLivechat\Support\ChatFeatures;
+use Dashed\DashedLivechat\Ai\Knowledge\ContentText;
+use Dashed\DashedLivechat\Ai\Knowledge\EmbeddingService;
+use Dashed\DashedLivechat\Ai\Knowledge\DatabaseSearchDriver;
+
 use Dashed\DashedPages\Models\Page;
 use Dashed\DashedArticles\Models\Article;
 use Dashed\DashedLivechat\Ai\Contracts\ChatTool;
@@ -48,6 +54,13 @@ class SearchContentTool implements ChatTool
         $query = (string) ($input['query'] ?? '');
         $results = [];
 
+        // Kennis v2: geef het passende stuk tekst mee, niet alleen titel en
+        // link. Zonder tekst kon het model een vraag over beleid of verzending
+        // niet beantwoorden en ging het gokken of doorverbinden.
+        if (ChatFeatures::ragV2($conversation->site_id)) {
+            return ['results' => $this->withExcerpts($types, $query, $limit, $conversation->site_id)];
+        }
+
         if (in_array('pages', $types, true) && class_exists(\Dashed\DashedPages\Models\Page::class)) {
             foreach ($this->driver->search(Page::class, ['name', 'content'], $conversation->site_id, $query, $limit) as $p) {
                 $results[] = ['type' => 'page', 'title' => $p->name, 'url' => rescue(fn () => $p->getUrl(), null, false)];
@@ -61,5 +74,42 @@ class SearchContentTool implements ChatTool
         }
 
         return ['results' => $results];
+    }
+
+    private function withExcerpts(array $types, string $query, int $limit, string $siteId): array
+    {
+        $limit = max(1, min($limit, 8));
+        $length = (int) config('dashed-livechat.rag.excerpt_length', 700);
+        $classes = array_filter([
+            'page' => in_array('pages', $types, true) && class_exists(\Dashed\DashedPages\Models\Page::class) ? \Dashed\DashedPages\Models\Page::class : null,
+            'article' => in_array('articles', $types, true) && class_exists(\Dashed\DashedArticles\Models\Article::class) ? \Dashed\DashedArticles\Models\Article::class : null,
+        ]);
+
+        $semantic = Customsetting::get('chat_search_driver', $siteId, 'fulltext') === 'embedding';
+        $results = [];
+
+        foreach ($classes as $type => $class) {
+            $hits = $semantic
+                ? rescue(fn () => app(EmbeddingService::class)->searchChunks($class, $siteId, $query, $limit), collect(), false)
+                : collect();
+
+            if ($hits->isEmpty()) {
+                $hits = app(DatabaseSearchDriver::class)->search($class, ['name', 'content'], $siteId, $query, $limit)
+                    ->map(fn ($model) => ['model' => $model, 'excerpt' => null]);
+            }
+
+            foreach ($hits as $hit) {
+                $model = $hit['model'];
+                $excerpt = $hit['excerpt'] ?: ContentText::snippet(ContentText::from($model->content), $query, $length);
+                $results[] = [
+                    'type' => $type,
+                    'title' => ContentText::from($model->name),
+                    'url' => rescue(fn () => $model->getUrl(), null, false),
+                    'excerpt' => mb_substr((string) $excerpt, 0, $length + 10),
+                ];
+            }
+        }
+
+        return $results;
     }
 }

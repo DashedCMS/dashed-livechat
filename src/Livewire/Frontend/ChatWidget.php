@@ -43,10 +43,13 @@ class ChatWidget extends Component
     public array $newAttachments = [];
     public bool $open = false;
     public bool $awaitingReply = false;
+    #[Locked]
     public int $lastMessageId = 0;
     public string $lastMessagePreview = '';
     public ?int $proactiveTriggerId = null;
+    #[Locked]
     public ?array $trigger = null;
+    #[Locked]
     public ?string $streamUrl = null;
 
     // Feature C: conversational contact capture

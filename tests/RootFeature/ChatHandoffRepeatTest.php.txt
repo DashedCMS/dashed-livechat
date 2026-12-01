@@ -1,0 +1,46 @@
+<?php
+
+uses(\Illuminate\Foundation\Testing\RefreshDatabase::class);
+
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Mail;
+use Dashed\DashedLivechat\Enums\AgentType;
+use Dashed\DashedLivechat\Models\ChatAgent;
+use Dashed\DashedLivechat\Models\ChatEvent;
+use Dashed\DashedLivechat\Models\ChatOpeningHour;
+use Dashed\DashedLivechat\Models\ChatConversation;
+use Dashed\DashedLivechat\Services\HandoffService;
+use Dashed\DashedLivechat\Mail\HandoffNotificationMail;
+
+beforeEach(function () {
+    Mail::fake();
+    ChatOpeningHour::create(['site_id' => 'main', 'day_of_week' => now(config('dashed-livechat.timezone'))->dayOfWeek, 'opens_at' => '00:00', 'closes_at' => '23:59']);
+    ChatAgent::create(['site_id' => 'main', 'type' => AgentType::Human->value, 'name' => 'Sanne', 'email' => 'sanne@example.com', 'is_active' => true]);
+});
+
+it('mailt medewerkers maar een keer als de AI twee keer om een medewerker vraagt', function () {
+    $c = ChatConversation::create(['site_id' => 'main', 'public_token' => (string) Str::uuid(), 'mode' => 'ai']);
+
+    app(HandoffService::class)->requestHandoff($c, 'eerste');
+    app(HandoffService::class)->requestHandoff($c->fresh(), 'tweede');
+
+    Mail::assertSent(HandoffNotificationMail::class, 1);
+    expect(ChatEvent::where('type', 'handoff_requested')->count())->toBe(1);
+});
+
+it('zet een gesprek dat een medewerker al overnam niet terug in de wachtrij', function () {
+    $c = ChatConversation::create(['site_id' => 'main', 'public_token' => (string) Str::uuid(), 'mode' => 'human']);
+
+    app(HandoffService::class)->escalateForFailure($c, 'AI-fout');
+
+    expect($c->fresh()->mode)->toBe('human');
+    Mail::assertNothingSent();
+});
+
+it('meldt een mensen-bemand gesprek dat al op wachten staat wel', function () {
+    $c = ChatConversation::create(['site_id' => 'main', 'public_token' => (string) Str::uuid(), 'mode' => 'waiting_human']);
+
+    app(HandoffService::class)->startHumanChat($c);
+
+    Mail::assertSent(HandoffNotificationMail::class, 1);
+});

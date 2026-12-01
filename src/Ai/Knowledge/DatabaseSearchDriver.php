@@ -3,7 +3,6 @@
 namespace Dashed\DashedLivechat\Ai\Knowledge;
 
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Schema;
 use Dashed\DashedLivechat\Ai\Knowledge\Contracts\KnowledgeSearchDriver;
 
 class DatabaseSearchDriver implements KnowledgeSearchDriver
@@ -18,13 +17,9 @@ class DatabaseSearchDriver implements KnowledgeSearchDriver
         /** @var \Illuminate\Database\Eloquent\Builder $query */
         $query = $modelClass::query();
 
-        // Site-scope: site_ids (json array) of site_id (string).
-        $model = new $modelClass();
-        if (in_array('site_ids', $model->getFillable()) || Schema::hasColumn($model->getTable(), 'site_ids')) {
-            $query->whereJsonContains('site_ids', $siteId);
-        } elseif (Schema::hasColumn($model->getTable(), 'site_id')) {
-            $query->where('site_id', $siteId);
-        }
+        // Site, publiek en publicatievenster. Voorheen alleen de site, waardoor
+        // de chat ook concepten en offline producten vond en noemde.
+        ChatVisibility::apply($query, $siteId);
 
         // Naam/omschrijving zijn vaak JSON-kolommen (binaire collation), waardoor
         // LIKE hoofdlettergevoelig is. Daarom LOWER() aan beide kanten. Matcht de

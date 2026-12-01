@@ -60,19 +60,35 @@ class HandoffService
      */
     public function startHumanChat(ChatConversation $c): void
     {
-        $this->performHandoff($c, 'Mensen-bemande chat');
+        $this->performHandoff($c, 'Mensen-bemande chat', fromAi: false);
     }
 
     /**
      * Voert de daadwerkelijke doorschuif uit: mode op wacht-op-medewerker,
      * event loggen, medewerkers + app notificeren.
      */
-    private function performHandoff(ChatConversation $c, ?string $reason): void
+    private function performHandoff(ChatConversation $c, ?string $reason, bool $fromAi = true): void
     {
         // De lokale statusverandering geldt ook voor sandbox-gesprekken (zo
         // ziet de agent-testomgeving dat er een escalatie plaatsvond), maar
         // sandbox-gesprekken mogen nooit echte medewerkers/apparaten
         // notificeren — dat gebeurt hieronder pas ná deze guard.
+        // Vanuit de AI (tool of fout): staat het gesprek al in de wachtrij of
+        // bij een medewerker, dan niet opnieuw iedereen mailen en pushen, en
+        // een medewerker die het al overnam niet terugzetten naar de wachtrij.
+        // De AI kan de handoff-tool in één beurt meer dan eens aanroepen.
+        // Verse stand uit de database: een medewerker kan het gesprek tijdens
+        // de AI-beurt hebben overgenomen.
+        if ($fromAi && $c->exists) {
+            $c->mode = $c->newQueryWithoutScopes()->whereKey($c->getKey())->value('mode') ?? $c->mode;
+        }
+
+        if ($fromAi && in_array($c->mode, [ConversationMode::WaitingHuman->value, ConversationMode::Human->value], true)) {
+            $c->events()->create(['type' => 'handoff_repeated', 'payload' => ['reason' => $reason]]);
+
+            return;
+        }
+
         $c->forceFill(['mode' => ConversationMode::WaitingHuman->value])->save();
         $c->events()->create(['type' => 'handoff_requested', 'payload' => ['reason' => $reason]]);
 
@@ -146,7 +162,9 @@ class HandoffService
         $emails = $query->pluck('email')->filter()->unique()->all();
 
         foreach ($emails as $email) {
-            Mail::to($email)->send(new HandoffNotificationMail($c, $reason));
+            // Eén kapot adres of een haperende mailserver mag de handoff zelf
+            // (en het antwoord aan de bezoeker) niet laten mislukken.
+            rescue(fn () => Mail::to($email)->send(new HandoffNotificationMail($c, $reason)));
         }
     }
 

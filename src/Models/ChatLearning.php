@@ -21,7 +21,7 @@ class ChatLearning extends Model
                 if (! $learning->is_active) {
                     return;
                 }
-                $driver = \Dashed\DashedCore\Models\Customsetting::get('chat_search_driver', $learning->site_id, 'embedding');
+                $driver = \Dashed\DashedCore\Models\Customsetting::get('chat_search_driver', $learning->site_id, 'fulltext');
                 if ($driver !== 'embedding') {
                     return;
                 }

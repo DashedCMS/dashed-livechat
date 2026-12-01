@@ -85,12 +85,26 @@ class ToolRegistry
     }
 
     /** @param ChatTool[] $tools */
-    public function anthropicSchema(array $tools): array
+    public function anthropicSchema(array $tools, ?\Dashed\DashedLivechat\Models\ChatConversation $conversation = null): array
     {
-        return collect($tools)->map(fn (ChatTool $t) => [
-            'name' => $t->name(),
-            'description' => $t->description(),
-            'input_schema' => $t->inputSchema(),
-        ])->all();
+        $orderV2 = $conversation && \Dashed\DashedLivechat\Support\ChatFeatures::orderLookupV2($conversation->site_id);
+
+        return collect($tools)->map(function (ChatTool $t) use ($orderV2) {
+            $schema = [
+                'name' => $t->name(),
+                'description' => $t->description(),
+                'input_schema' => $t->inputSchema(),
+            ];
+
+            // Bestelling opzoeken v2: de postcode van het afleveradres mag in
+            // plaats van het e-mailadres. Het ordernummer blijft verplicht.
+            if ($orderV2 && in_array($t->name(), ['getOrderStatus', 'startReturn'], true)) {
+                $schema['description'] .= ' In plaats van het e-mailadres mag ook de postcode van het afleveradres. Vraag nooit om beide als een van de twee al gegeven is.';
+                $schema['input_schema']['properties']['postcode'] = ['type' => 'string', 'description' => 'De postcode van het afleveradres, als de bezoeker die geeft in plaats van het e-mailadres.'];
+                $schema['input_schema']['required'] = array_values(array_diff($schema['input_schema']['required'] ?? [], ['email']));
+            }
+
+            return $schema;
+        })->all();
     }
 }

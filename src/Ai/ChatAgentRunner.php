@@ -5,6 +5,10 @@
 namespace Dashed\DashedLivechat\Ai;
 
 use Dashed\DashedLivechat\Models\ChatAgent;
+use Dashed\DashedLivechat\Support\ChatFeatures;
+use Dashed\DashedLivechat\Guardrails\OutputGuard;
+use Dashed\DashedLivechat\Services\AiUsageLimits;
+use Dashed\DashedLivechat\Guardrails\UntrustedContent;
 use Dashed\DashedLivechat\Models\ChatMessage;
 use Dashed\DashedLivechat\Models\ChatConversation;
 use Dashed\DashedLivechat\Services\ConversationManager;
@@ -39,7 +43,7 @@ class ChatAgentRunner
         /** @var ChatAgent $agent */
         $agent = $conversation->aiAgent;
         $tools = $this->registry->forAgent($agent);
-        $toolSchema = $this->registry->anthropicSchema($tools);
+        $toolSchema = $this->registry->anthropicSchema($tools, $conversation);
 
         $summary = app(\Dashed\DashedLivechat\Services\ConversationSummarizer::class)->summaryFor($conversation);
         $messages = $this->buildHistory($conversation, $summary !== null);
@@ -47,6 +51,18 @@ class ChatAgentRunner
         if ($summary) {
             $system .= "\n\nSamenvatting van het eerdere gesprek (context):\n" . $summary;
         }
+
+        // Veiligheid v2 (per site, standaard uit): plafonds, tool-resultaten
+        // als gemarkeerde data, en geen e-mailadres of telefoonnummer in het
+        // antwoord dat het model niet in dit gesprek zag. Het antwoord wordt
+        // dan niet live gestreamd, want wat al in de browser staat valt niet
+        // meer op te schonen; de bezoeker krijgt het in één keer.
+        $safety = ChatFeatures::safetyV2($conversation->site_id);
+        if ($safety && ($limit = app(AiUsageLimits::class)->exceeded($conversation)) !== null) {
+            return $this->limitReached($conversation, $agent, $limit, $onText);
+        }
+        $streamText = $safety ? null : $onText;
+        $seen = $safety ? array_merge([$system], array_column($messages, 'content')) : [];
 
         $maxIterations = (int) config('dashed-livechat.max_tool_iterations', 5);
         $toolTrace = [];
@@ -56,11 +72,11 @@ class ChatAgentRunner
         for ($i = 0; $i < $maxIterations; $i++) {
             // I1: before each turn after the first, reset the browser's live buffer
             // so pre-tool "thinking" text is not concatenated with the final answer.
-            if ($i > 0 && $onReset !== null) {
+            if ($i > 0 && $onReset !== null && $streamText !== null) {
                 ($onReset)();
             }
 
-            if ($onText !== null) {
+            if ($streamText !== null) {
                 $response = LivechatAi::requireClaude()->streamMessages($messages, [
                     'system' => $system,
                     'tools' => $toolSchema,
@@ -68,7 +84,8 @@ class ChatAgentRunner
                     'temperature' => $agent->temperature,
                     'max_tokens' => (int) ($agent->max_tokens ?: 1536),
                     'cache' => true,
-                ], $onText);
+                    'purpose' => 'livechat',
+                ], $streamText);
             } else {
                 $response = LivechatAi::requireClaude()->messages($messages, [
                     'system' => $system,
@@ -77,6 +94,7 @@ class ChatAgentRunner
                     'temperature' => $agent->temperature,
                     'max_tokens' => (int) ($agent->max_tokens ?: 1536),
                     'cache' => true,
+                    'purpose' => 'livechat',
                 ]);
             }
 
@@ -101,6 +119,16 @@ class ChatAgentRunner
 
             if (($response['stop_reason'] ?? null) !== 'tool_use') {
                 $text = $this->extractText($content);
+
+                if ($safety) {
+                    [$text, $redacted] = OutputGuard::redact($text, $seen);
+                    if ($redacted > 0) {
+                        $conversation->events()->create(['type' => 'output_redacted', 'payload' => ['count' => $redacted]]);
+                    }
+                    if ($onText !== null && $text !== '') {
+                        ($onText)($text);
+                    }
+                }
 
                 return $this->conversations->addAiMessage($conversation, $agent, $text, $toolTrace, $tokensIn, $tokensOut);
             }
@@ -131,10 +159,14 @@ class ChatAgentRunner
                         ->all();
                 }
                 $toolTrace[] = $trace;
+                $encoded = $safety ? UntrustedContent::wrap($result) : json_encode($result);
+                if ($safety) {
+                    $seen[] = $encoded;
+                }
                 $toolResults[] = [
                     'type' => 'tool_result',
                     'tool_use_id' => $block['id'],
-                    'content' => json_encode($result),
+                    'content' => $encoded,
                 ];
             }
             $messages[] = ['role' => 'user', 'content' => $toolResults];
@@ -149,6 +181,27 @@ class ChatAgentRunner
             $tokensIn,
             $tokensOut
         );
+    }
+
+    protected function limitReached(ChatConversation $conversation, ChatAgent $agent, string $limit, ?callable $onText): ChatMessage
+    {
+        $conversation->events()->create(['type' => 'ai_limit_reached', 'payload' => ['limit' => $limit]]);
+
+        $text = __('Ik haal er een collega bij die je verder helpt.');
+        $message = $this->conversations->addAiMessage($conversation, $agent, $text);
+        if ($onText !== null) {
+            ($onText)($text);
+        }
+
+        // Bij het dagplafond van de site niet elk nieuw gesprek medewerkers laten
+        // mailen en pushen: een keer per site per dag.
+        $notify = $limit !== 'site'
+            || \Illuminate\Support\Facades\Cache::add('chat-ai-site-limit:'.$conversation->site_id.':'.now()->toDateString(), true, now()->endOfDay());
+        if ($notify) {
+            app(\Dashed\DashedLivechat\Services\HandoffService::class)->escalateForFailure($conversation, 'AI-plafond bereikt ('.$limit.')');
+        }
+
+        return $message;
     }
 
     /** @return array<int, array{role:string, content:mixed}> */
@@ -221,7 +274,7 @@ class ChatAgentRunner
 
     protected function maskInput(array $input): array
     {
-        foreach (['orderNumber', 'email'] as $sensitive) {
+        foreach (['orderNumber', 'email', 'postcode'] as $sensitive) {
             if (array_key_exists($sensitive, $input)) {
                 $input[$sensitive] = \Dashed\DashedLivechat\Services\OrderVerification::mask((string) $input[$sensitive]);
             }

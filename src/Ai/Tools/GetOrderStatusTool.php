@@ -43,6 +43,7 @@ class GetOrderStatusTool implements ChatTool
             $conversation,
             $input['orderNumber'] ?? null,
             $input['email'] ?? null,
+            $input['postcode'] ?? null,
         );
 
         return match ($result->status) {

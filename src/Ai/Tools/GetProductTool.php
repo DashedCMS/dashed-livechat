@@ -37,8 +37,7 @@ class GetProductTool implements ChatTool
 
         $locale = $conversation->locale ?: app()->getLocale();
 
-        $product = Product::query()
-            ->whereJsonContains('site_ids', $conversation->site_id)
+        $product = \Dashed\DashedLivechat\Ai\Knowledge\ChatVisibility::apply(Product::query(), $conversation->site_id)
             ->where('slug->' . $locale, $input['slug'] ?? null)
             ->first();
 

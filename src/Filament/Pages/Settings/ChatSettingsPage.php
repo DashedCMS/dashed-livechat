@@ -2,6 +2,8 @@
 
 namespace Dashed\DashedLivechat\Filament\Pages\Settings;
 
+use Dashed\DashedLivechat\Support\ChatFeatures;
+
 use Filament\Pages\Page;
 use Filament\Schemas\Schema;
 use Dashed\DashedCore\Classes\Sites;
@@ -48,6 +50,9 @@ class ChatSettingsPage extends Page implements HasSchemas
             $formData["chat_out_of_hours_behavior_{$site['id']}"] = Customsetting::get('chat_out_of_hours_behavior', $site['id'], 'ai_only');
             $formData["chat_delay_notice_{$site['id']}"] = Customsetting::get('chat_delay_notice', $site['id'], 'We zijn nu buiten openingstijden. Je kunt gerust je bericht achterlaten — een reactie kan iets langer duren.');
             $formData["chat_search_driver_{$site['id']}"] = Customsetting::get('chat_search_driver', $site['id'], 'fulltext');
+            foreach ([ChatFeatures::RAG_V2, ChatFeatures::ORDER_LOOKUP_V2, ChatFeatures::SAFETY_V2] as $flag) {
+                $formData["{$flag}_{$site['id']}"] = (bool) Customsetting::get($flag, $site['id'], false);
+            }
             $formData["chat_contact_phone_{$site['id']}"] = Customsetting::get('chat_contact_phone', $site['id']);
             $formData["chat_contact_email_{$site['id']}"] = Customsetting::get('chat_contact_email', $site['id']);
             $formData["chat_handoff_notifications_{$site['id']}"] = (bool) Customsetting::get('chat_handoff_notifications', $site['id'], true);
@@ -106,6 +111,18 @@ class ChatSettingsPage extends Page implements HasSchemas
                             'embedding' => __('Semantisch (embeddings)'),
                         ])
                         ->default('fulltext'),
+                    Toggle::make(ChatFeatures::RAG_V2."_{$site['id']}")
+                        ->label(__('Chatbot: slimmere kennis (bèta)'))
+                        ->helperText(__('Deelt pagina\'s en artikelen op in stukken, geeft de chatbot de passende tekst mee en werkt de index bij zodra je iets opslaat. Werkt het best met de zoekstrategie Semantisch.'))
+                        ->default(false),
+                    Toggle::make(ChatFeatures::ORDER_LOOKUP_V2."_{$site['id']}")
+                        ->label(__('Chatbot: bestelling opzoeken met postcode (bèta)'))
+                        ->helperText(__('Een klant kan zijn bestelling ook vinden met ordernummer en postcode. Pogingen worden per bezoeker over alle gesprekken geteld.'))
+                        ->default(false),
+                    Toggle::make(ChatFeatures::SAFETY_V2."_{$site['id']}")
+                        ->label(__('Chatbot: extra beveiliging en plafonds (bèta)'))
+                        ->helperText(__('Behandelt websitetekst als data, haalt onbekende e-mailadressen en telefoonnummers uit antwoorden en zet een plafond op het aantal AI-antwoorden. Antwoorden komen dan in één keer in plaats van woord voor woord.'))
+                        ->default(false),
                     TextInput::make("chat_contact_phone_{$site['id']}")
                         ->label(__('Snelcontact telefoonnummer'))
                         ->tel()
@@ -157,6 +174,9 @@ class ChatSettingsPage extends Page implements HasSchemas
             Customsetting::set('chat_out_of_hours_behavior', $state["chat_out_of_hours_behavior_{$site['id']}"] ?? 'ai_only', $site['id']);
             Customsetting::set('chat_delay_notice', $state["chat_delay_notice_{$site['id']}"] ?? null, $site['id']);
             Customsetting::set('chat_search_driver', $state["chat_search_driver_{$site['id']}"] ?? 'fulltext', $site['id']);
+            foreach ([ChatFeatures::RAG_V2, ChatFeatures::ORDER_LOOKUP_V2, ChatFeatures::SAFETY_V2] as $flag) {
+                Customsetting::set($flag, ($state["{$flag}_{$site['id']}"] ?? false) ? '1' : '0', $site['id']);
+            }
             Customsetting::set('chat_contact_phone', $state["chat_contact_phone_{$site['id']}"] ?? null, $site['id']);
             Customsetting::set('chat_contact_email', $state["chat_contact_email_{$site['id']}"] ?? null, $site['id']);
             Customsetting::set('chat_handoff_notifications', $state["chat_handoff_notifications_{$site['id']}"] ? '1' : '0', $site['id']);

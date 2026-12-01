@@ -1,0 +1,119 @@
+<?php
+
+uses(\Illuminate\Foundation\Testing\RefreshDatabase::class);
+
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Queue;
+use Dashed\DashedPages\Models\Page;
+use Dashed\DashedCore\Models\Customsetting;
+use Dashed\DashedLivechat\Models\ChatEmbedding;
+use Dashed\DashedLivechat\Support\ChatFeatures;
+use Dashed\DashedLivechat\Ai\Knowledge\TextChunker;
+use Dashed\DashedLivechat\Models\ChatConversation;
+use Dashed\DashedLivechat\Jobs\RefreshChatKnowledgeJob;
+use Dashed\DashedLivechat\Ai\Tools\SearchContentTool;
+
+function ragPage(string $name, string $html, array $extra = []): Page
+{
+    return Page::create(array_merge([
+        'name' => ['nl' => $name],
+        'slug' => ['nl' => Str::slug($name)],
+        'content' => ['nl' => [['type' => 'content', 'data' => ['content' => $html]]]],
+        'site_ids' => ['main'],
+        'public' => 1,
+    ], $extra));
+}
+
+function ragConversation(): ChatConversation
+{
+    return ChatConversation::create(['site_id' => 'main', 'public_token' => (string) Str::uuid()]);
+}
+
+it('knipt lange tekst in overlappende stukken op zinsgrenzen', function () {
+    $text = implode(' ', array_map(fn ($i) => "Dit is zin nummer {$i} met wat extra woorden erin.", range(1, 60)));
+
+    $chunks = TextChunker::chunk($text, 300, 80);
+
+    expect(count($chunks))->toBeGreaterThan(5);
+    foreach ($chunks as $chunk) {
+        expect(mb_strlen($chunk))->toBeLessThanOrEqual(300)->and($chunk)->toEndWith('.');
+    }
+    // Overlap: het begin van stuk 2 stond ook aan het eind van stuk 1.
+    $firstSentenceOfSecond = explode('. ', $chunks[1])[0];
+    expect($chunks[0])->toContain($firstSentenceOfSecond);
+});
+
+it('geeft zonder schakelaar alleen titel en link, zoals voorheen', function () {
+    ragPage('Verzending', '<p>We versturen gratis vanaf 50 euro.</p>');
+
+    $result = app(SearchContentTool::class)->handle(['query' => 'verzending', 'types' => ['pages']], ragConversation());
+
+    expect($result['results'][0])->not->toHaveKey('excerpt');
+});
+
+it('geeft met de schakelaar het passende stuk tekst mee, ook via tekstzoeken', function () {
+    Customsetting::set(ChatFeatures::RAG_V2, true, 'main');
+    ragPage('Verzending', '<p>We versturen gratis vanaf 50 euro. Binnen Nederland duurt het een werkdag.</p>');
+    ragPage('Concept', '<p>Verzending wordt duurder</p>', ['public' => 0]);
+
+    $result = app(SearchContentTool::class)->handle(['query' => 'verzending', 'types' => ['pages']], ragConversation());
+
+    expect($result['results'])->toHaveCount(1)
+        ->and($result['results'][0]['excerpt'])->toContain('gratis vanaf 50 euro');
+});
+
+it('indexeert in stukken en vindt het stuk met het antwoord', function () {
+    Customsetting::set(ChatFeatures::RAG_V2, true, 'main');
+    Customsetting::set('chat_search_driver', 'embedding', 'main');
+    Customsetting::set('open_ai_api_key', 'test');
+    Cache::forever('ai_connected_openai', true);
+    config()->set('dashed-livechat.rag.chunk_size', 120);
+    config()->set('dashed-livechat.rag.chunk_overlap', 0);
+
+    // Vector [1,0] voor het stuk over retour (en de vraag), [0,1] voor de rest.
+    Http::fake(function ($request) {
+        $input = mb_strtolower(json_encode($request->data()['input'] ?? ''));
+
+        return Http::response(['data' => [['embedding' => str_contains($input, 'retour') ? [1.0, 0.0] : [0.0, 1.0]]]]);
+    });
+
+    ragPage('Service', '<p>Onze winkel is open van negen tot vijf op werkdagen en op zaterdag.</p><p>Je kunt een retour binnen 30 dagen aanmelden via je account.</p>');
+
+    $this->artisan('chat:index-embeddings main')->assertExitCode(0);
+    expect(ChatEmbedding::where('embeddable_type', Page::class)->count())->toBeGreaterThan(1);
+
+    $result = app(SearchContentTool::class)->handle(['query' => 'retour', 'types' => ['pages']], ragConversation());
+
+    expect($result['results'])->toHaveCount(1)
+        ->and($result['results'][0]['excerpt'])->toContain('binnen 30 dagen')
+        ->not->toContain('negen tot vijf');
+});
+
+it('werkt de index bij na opslaan, alleen op een site met kennis v2', function () {
+    Queue::fake();
+    $page = ragPage('Retour', '<p>Oud</p>');
+    Queue::assertNotPushed(RefreshChatKnowledgeJob::class);
+
+    Customsetting::set(ChatFeatures::RAG_V2, true, 'main');
+    Customsetting::set('chat_search_driver', 'embedding', 'main');
+    cms()->builder('sites', [['id' => 'main', 'name' => 'Main', 'locales' => ['nl']]]);
+
+    config()->set('queue.default', 'database');
+    $page->update(['content' => ['nl' => [['type' => 'content', 'data' => ['content' => '<p>Nieuw</p>']]]]]);
+    Queue::assertPushed(RefreshChatKnowledgeJob::class, fn ($job) => $job->modelClass === Page::class && $job->modelId === $page->id);
+});
+
+it('haalt een offline gehaalde pagina uit de index bij het bijwerken', function () {
+    Customsetting::set(ChatFeatures::RAG_V2, true, 'main');
+    Customsetting::set('chat_search_driver', 'embedding', 'main');
+    cms()->builder('sites', [['id' => 'main', 'name' => 'Main', 'locales' => ['nl']]]);
+    Queue::fake();
+    $page = ragPage('Weg', '<p>Tekst</p>', ['public' => 0]);
+    ChatEmbedding::create(['site_id' => 'main', 'embeddable_type' => Page::class, 'embeddable_id' => $page->id, 'content_hash' => 'x', 'vector' => [1, 0]]);
+
+    (new RefreshChatKnowledgeJob(Page::class, $page->id))->handle(app(\Dashed\DashedLivechat\Ai\Knowledge\EmbeddingService::class));
+
+    expect(ChatEmbedding::count())->toBe(0);
+});

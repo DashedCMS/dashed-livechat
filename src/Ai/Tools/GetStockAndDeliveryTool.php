@@ -40,9 +40,7 @@ class GetStockAndDeliveryTool implements ChatTool
         $needle = trim((string) ($input['product'] ?? ''));
         $locale = $conversation->locale ?: app()->getLocale();
 
-        $product = Product::query()
-            ->whereJsonContains('site_ids', $conversation->site_id)
-            ->where('public', 1)
+        $product = \Dashed\DashedLivechat\Ai\Knowledge\ChatVisibility::apply(Product::query(), $conversation->site_id)
             ->where(function ($q) use ($needle, $locale) {
                 $q->where('slug->' . $locale, $needle)
                     ->orWhere('name->' . $locale, 'like', "%{$needle}%");

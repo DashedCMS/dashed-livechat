@@ -30,6 +30,27 @@ return [
     // Max verificatiepogingen voor orderstatus per conversatie.
     'order_lookup_max_attempts' => 5,
 
+    // Met livechat_order_lookup_v2_enabled: hoeveel volwaardige pogingen om een
+    // bestelling te vinden per bezoeker (gehashed IP) per uur, over alle gesprekken.
+    'order_lookup_max_attempts_per_ip_per_hour' => 10,
+
+    // Met livechat_safety_v2_enabled: plafonds op AI-antwoorden. Per site te
+    // overschrijven met chat_ai_max_replies_per_conversation en
+    // chat_ai_max_replies_per_site_per_day. 0 is geen plafond.
+    'limits' => [
+        'ai_replies_per_conversation' => 40,
+        'ai_replies_per_site_per_day' => 1000,
+    ],
+
+    // Met livechat_rag_v2_enabled: grootte van de stukken tekst in de index
+    // (tekens) en hoeveel stukken per record hooguit een embedding krijgen.
+    'rag' => [
+        'chunk_size' => 900,
+        'chunk_overlap' => 150,
+        'max_chunks_per_record' => 12,
+        'excerpt_length' => 700,
+    ],
+
     // Tijdzone van de vestiging voor openingstijden-evaluatie.
     'timezone' => 'Europe/Amsterdam',
 
