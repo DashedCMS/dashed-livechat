@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.44.0 - 2026-12-01
+
+- Zoeken en tools vinden alleen publieke inhoud van de eigen site binnen het publicatievenster (`ChatVisibility`); de index ruimt verdwenen records op.
+- Indexeren van pagina's en artikelen crashte op content-arrays (`ContentText`). Geen betaalde zoekaanroep meer op sites zonder index; fulltext is de standaard zoekdriver.
+- Overdracht naar een medewerker mailt en pusht niet meer dubbel; `#[Locked]` op gevoelige widgeteigenschappen.
+- Drie nieuwe schakelaars per site, standaard uit: `livechat_safety_v2_enabled`, `livechat_order_lookup_v2_enabled` (ordernummer plus postcode), `livechat_rag_v2_enabled` (zoeken in de tekst van pagina's en artikelen, met `RefreshChatKnowledgeJob`).
+- Migratie `update_chat_embeddings_with_chunks`.
+
 ## v4.43.1
 
 - Fix: the `X-Dashed-Livechat: off` opt-out now works with both middlewares. `InjectVisitorPresence` (inner) removed the header before `InjectChatWidget` (outer) saw it, so the widget was still injected. Neither middleware removes the header any more.
