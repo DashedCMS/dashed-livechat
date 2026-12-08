@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.44.1 - 2026-12-08
+
+- Wachtrij telde gesloten en inactieve gesprekken mee (`mode` bleef `waiting_human`), waardoor bezoekers "nummer 40, ± 120 min" zagen. `ChatQueue` telt nu alleen actieve gesprekken.
+
 ## v4.44.0 - 2026-12-01
 
 - Zoeken en tools vinden alleen publieke inhoud van de eigen site binnen het publicatievenster (`ChatVisibility`); de index ruimt verdwenen records op.

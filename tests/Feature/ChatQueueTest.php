@@ -6,12 +6,12 @@ use Dashed\DashedLivechat\Services\ChatQueue;
 use Dashed\DashedLivechat\Models\ChatConversation;
 use Dashed\DashedLivechat\Services\OpeningHoursService;
 
-function waitingConversation(string $site = 'main', ?int $assigned = null, string $lastRole = 'visitor'): ChatConversation
+function waitingConversation(string $site = 'main', ?int $assigned = null, string $lastRole = 'visitor', string $status = 'active'): ChatConversation
 {
     return ChatConversation::create([
         'site_id' => $site,
         'public_token' => (string) \Illuminate\Support\Str::uuid(),
-        'status' => 'active',
+        'status' => $status,
         'mode' => 'waiting_human',
         'assigned_agent_id' => $assigned,
         'last_message_role' => $lastRole,
@@ -74,4 +74,15 @@ it('geeft geen wachttijd buiten kantooruren', function () {
     $q = queue(open: false);
     expect($q->estimatedWaitMinutes($conv))->toBeNull()
         ->and($q->isWithinOfficeHours('main'))->toBeFalse();
+});
+
+it('telt gesloten en inactieve gesprekken niet mee in de wachtrij', function () {
+    $closed = waitingConversation('main', null, 'visitor', 'closed');
+    waitingConversation('main', null, 'visitor', 'inactive');
+    $waiting = waitingConversation();
+
+    $q = queue();
+    expect($q->positionOf($closed))->toBe(0)
+        ->and($q->positionOf($waiting))->toBe(1)
+        ->and($q->estimatedWaitMinutes($waiting))->toBe(3);
 });

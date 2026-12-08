@@ -32,6 +32,11 @@ class ChatQueue
             return 0;
         }
 
+        // Een gesloten of inactief gesprek wacht niet meer: de bezoeker is weg.
+        if ($conversation->status !== 'active') {
+            return 0;
+        }
+
         // Alleen gesprekken waar nog NIET op gereageerd is tellen mee: de bezoeker
         // was als laatste aan het woord. Een gesprek waar de agent al reageerde (of
         // dit gesprek zelf) staat niet meer in de rij, ook al blijft de mode
@@ -43,6 +48,7 @@ class ChatQueue
         $ahead = ChatConversation::query()
             ->where('site_id', $conversation->site_id)
             ->where('mode', 'waiting_human')
+            ->where('status', 'active')
             ->whereNull('assigned_agent_id')
             ->where('last_message_role', 'visitor')
             ->where('id', '!=', $conversation->id)
